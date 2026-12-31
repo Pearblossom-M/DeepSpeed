@@ -106,3 +106,50 @@ class TestGdnWeightRefresh(DistributedTest):
         segki_refresh(block)
         with torch.no_grad():
             torch.testing.assert_close(block.eval()(x), reference.eval()(x))
+
+    def test_training_ignores_poisoned_rollout_cache(self):
+        hf = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+        from deepspeed.module_inject.segment_ki import segki_refresh
+        with patch.object(hf, "torch_chunk_gated_delta_rule", inspect.unwrap(hf.torch_chunk_gated_delta_rule)), \
+                patch.object(hf, "causal_conv1d_fn", inspect.unwrap(hf.causal_conv1d_fn)):
+            block, reference, _ = self._blocks()
+            x = torch.randn(2, 8, block.in_proj_qkv.in_features, device=block.in_proj_qkv.weight.device)
+            names = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "conv1d")
+            weights = [getattr(block, name).weight for name in names]
+            expected = [getattr(reference, name).weight for name in names]
+            optimizer = torch.optim.SGD(weights, lr=0.01)
+            baseline = torch.optim.SGD(expected, lr=0.01)
+
+            with torch.no_grad():
+                block(x)
+            cached = getattr(block, "_ki_tp_cat_w", None)
+            # Pin the cached object itself so poisoning its slices can only be caught through reuse.
+            assert cached is not None, "no-grad TP rollout must build the concatenated projection cache"
+            with torch.no_grad():
+                block(x)
+            assert block._ki_tp_cat_w is cached, "no-grad rollout must reuse its projection cache"
+
+            # Poison only the cached slices; grad-enabled training must read live Parameters instead.
+            cached[1].add_(10.0)
+            cached[2].add_(10.0)
+            for weight, ref in zip(weights, expected):
+                torch.testing.assert_close(weight, ref, atol=0, rtol=0)
+
+            block.train()
+            reference.train()
+            for _ in range(2):
+                optimizer.zero_grad()
+                baseline.zero_grad()
+                grad = torch.randn_like(x)
+                block(x).backward(grad)
+                reference(x).backward(grad)
+                for name, weight, ref in zip(names, weights, expected):
+                    assert weight.grad is not None, name
+                    dist.all_reduce(weight.grad)
+                    torch.testing.assert_close(weight.grad, ref.grad, atol=1e-5, rtol=1e-4)
+                optimizer.step()
+                baseline.step()
+
+            segki_refresh(block)
+            with torch.no_grad():
+                torch.testing.assert_close(block.eval()(x), reference.eval()(x))
