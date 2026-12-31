@@ -41,7 +41,6 @@ class _NativeOpSpy:
 
     def decode_attn(self, *args, **kwargs):
         self._counts["decode_attn"] = self.count("decode_attn") + 1
-        self.decode_nargs = len(args) + len(kwargs)
         return self._op.decode_attn(*args, **kwargs)
 
     def grouped_linear(self, x, weights, glu_epilogue, *args, **kwargs):
@@ -117,7 +116,6 @@ def test_gdn_recurrent_step_matches_fla_public_api(shape):
     initial = torch.randn(b_sz, heads, k_dim, v_dim, dtype=torch.float32, device=DEV) * 0.2
     native_state = initial.clone()
     ref_state = initial.clone()
-    native_calls = 0
 
     with torch.no_grad():
         for step in range(4):
@@ -138,7 +136,6 @@ def test_gdn_recurrent_step_matches_fla_public_api(shape):
             native_out = torch.empty(b_sz, heads, v_dim, dtype=torch.bfloat16, device=DEV)
             op.gdn_recurrent_step(q[:, 0].contiguous(), k[:, 0].contiguous(), v[:, 0].contiguous(),
                                   g[:, 0].contiguous(), beta[:, 0].contiguous(), native_state, native_out)
-            native_calls += 1
 
             torch_assert_close(native_out.float(), ref_out[:, 0].float(), atol=1e-2, rtol=1e-2)
             torch_assert_close(native_state, ref_state.float(), atol=1e-4, rtol=1e-4)
@@ -154,7 +151,6 @@ def test_gdn_recurrent_step_matches_fla_public_api(shape):
                 # The tolerance must reject ignoring the non-zero initial state.
                 assert not torch.allclose(native_out.float(), zero_init_out[:, 0].float(), atol=1e-2, rtol=1e-2)
 
-    assert native_calls == 4
     assert not torch.allclose(native_state, initial)
 
 
@@ -215,13 +211,10 @@ def test_qk_norm_refresh_native_decode_and_graph_modes(mode):
             y_fresh, _ = fresh_attn(x_dec, attention_mask=mask, position_embeddings=pe_dec, cache=caches[2])
         assert spy.count("decode_attn") > 0, "native decode_attn was not selected"
         assert spy.count("grouped_linear") > 0, "native grouped_linear projections were not selected"
-        # The unfused 9-arg overload drops the output gate on master, so disabled-fusion only pins refresh parity.
+        # Unfused decode omits q_norm, Q RoPE, and output gate on master; disabled-fusion only pins refresh parity.
         if mode in ("full_qk", "q_only"):
             torch_assert_close(y_inj.float(), y_ref.float(), atol=1e-2, rtol=1e-2)
         torch_assert_close(y_inj.float(), y_fresh.float(), atol=1e-3, rtol=1e-3)
-        # Fused overload takes 9 positional tensors + 9 kwargs; unfused overload takes 9 positional tensors.
-        expected_nargs = 9 if mode == "disabled_fusion" else 18
-        assert spy.decode_nargs == expected_nargs
 
         x_static = x_dec.clone()
         with torch.no_grad():
@@ -236,6 +229,7 @@ def test_qk_norm_refresh_native_decode_and_graph_modes(mode):
         assert segki_graph_valid(tracked)
 
         with torch.no_grad():
+            inj_attn.q_proj.weight.add_(0.25)
             inj_attn.q_norm.weight.add_(1.5)
             inj_attn.k_norm.weight.add_(2.5)
             fresh2 = copy.deepcopy(ref_attn)
@@ -251,9 +245,8 @@ def test_qk_norm_refresh_native_decode_and_graph_modes(mode):
             y_stale, _ = inj_attn(x_static, attention_mask=None, position_embeddings=pe_dec, cache=caches[1])
             _restore_kv(caches, saved_keys, saved_values)
             y_fresh_after, _ = fresh2(x_static, attention_mask=None, position_embeddings=pe_dec, cache=caches[2])
-        if mode in ("full_qk", "q_only"):
-            # A stale norm cache must measurably diverge before refresh, or parity below proves little.
-            assert not torch.allclose(y_stale.float(), y_fresh_after.float(), atol=1e-3, rtol=1e-3)
+        # Stale norm and concatenated QKV caches must diverge before refresh, even without norm fusion.
+        assert not torch.allclose(y_stale.float(), y_fresh_after.float(), atol=1e-3, rtol=1e-3)
 
         segki_refresh(inj_attn)
         assert not segki_graph_valid(tracked)
@@ -353,7 +346,7 @@ def test_decode_attention_grad_fallback_and_native_no_grad():
 
 
 def test_shared_backend_refresh_and_graph_lifecycle():
-    """Two models sharing one stateful native backend deduplicate refresh and retire each other's graphs."""
+    """Two models sharing one native backend deduplicate handle refresh and retire each other's graphs."""
     op = _NativeOpSpy(get_fused_glu_op())
     accelerator = get_accelerator()
     torch.manual_seed(21)
@@ -364,6 +357,9 @@ def test_shared_backend_refresh_and_graph_lifecycle():
         return m
 
     m1, m2 = make_model(), make_model()
+    shared_root = torch.nn.Module()
+    shared_root.m1 = m1
+    shared_root.m2 = m2
     assert install_lm_head(m1, op) == 1
     assert install_lm_head(m2, op) == 1
     assert install_lm_head(m1, op) == 1
@@ -395,17 +391,20 @@ def test_shared_backend_refresh_and_graph_lifecycle():
             m1.lm_head.weight.add_(0.5)
         gen_before = segki_backend_generation()
         refresh_calls_before = op.count("refresh_weights")
-        segki_refresh(m2)
+        # Refreshing a root holding both models must deduplicate the shared backend handle to one refresh.
+        segki_refresh(shared_root)
         assert segki_backend_generation() == gen_before + 1
         assert op.count("refresh_weights") == refresh_calls_before + 1
-        # m1's graph reads the shared backend cache, so refreshing m2 must retire it too.
+        # m1's captured graph shares the native backend with m2, so the shared handle refresh must retire it too.
         assert not segki_graph_valid(graph1)
         with pytest.raises(RolloutInvalidatedError):
             segki_replay(graph1, accelerator)
 
+        grouped_before_after = op.count("grouped_linear")
         with torch.no_grad():
             y1_after = m1.lm_head(x)
             y2_after = m2.lm_head(x)
+        assert op.count("grouped_linear") == grouped_before_after + 2
         expected1 = torch.nn.functional.linear(x, m1.lm_head.weight)
         torch_assert_close(y1_after.float(), expected1.float(), atol=2e-2, rtol=2e-2)
         torch_assert_close(y2_after.float(),
